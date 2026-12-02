@@ -1,4 +1,4 @@
-"""Compare LHS 100 with random and adaptive enrichment of a shared LHS 50.
+"""Compare LHS/random 100 and two adaptive enrichments of a shared LHS 50.
 
 Stored RK4 responses are accessed for fitting only after an input is selected.
 Acquisition uses GP variance and recursive sensitivities on initial training inputs.
@@ -24,9 +24,9 @@ N_INITIAL = 50
 N_FINAL = 100
 CANDIDATE_POOL_SIZE = 10000
 N_PREDICT = 100000
-SEEDS = range(1, 11)
+SEEDS = range(11, 16)
 BATCH_SIZE = 2000
-OUTPUT_DIR = Path(__file__).resolve().parent / "results" / "kriging_lhs100_lhs_random_lhs_adaptive_late"
+OUTPUT_DIR = Path(__file__).resolve().parent / "results" / "kriging_structure_adaptive_comparison"
 NORMAL_MEAN = np.array([2000.0, 2000.0, 20.0, 40.0, 600.0])
 NORMAL_STD = np.array([200.0, 200.0, 2.0, 4.0, 60.0])
 AMPLITUDE_BOUNDS = (0.09, 0.11)
@@ -34,6 +34,7 @@ OMEGA_BOUNDS = (1.8 * np.pi, 2.2 * np.pi)
 PDF_EXPONENT = 0.5
 SENSITIVITY_UPDATE_INTERVAL = 10
 SENSITIVITY_START_TIME = 5.0
+STRUCTURE_UPDATE_INTERVAL = 10
 
 
 def fit_one_trajectory(index, inputs, responses, time, terms):
@@ -196,18 +197,25 @@ def lhs_inputs(count, rng):
     return np.column_stack((physical, forcing))
 
 
-def train_baseline(x_train, y_train, time, indices):
+def train_baseline(x_train, y_train, time, indices, previous_terms=None,
+                   input_mean=None, input_std=None):
     u_train = x_train[:, 5] * np.sin(time[:, None] * x_train[:, 6])
     all_terms = narx.make_narx_terms()
     print(f"Selecting NARX structure with {len(indices)} samples...", flush=True)
     candidates, _, _ = narx.generate_structure_candidates(y_train, u_train, indices, all_terms)
+    if previous_terms is not None:
+        lookup = {tuple(term): i for i, term in enumerate(all_terms)}
+        previous_columns = np.array(sorted(lookup[tuple(term)] for term in previous_terms))
+        if not any(np.array_equal(previous_columns, np.sort(c)) for c in candidates):
+            candidates.append(previous_columns)
     best, _ = narx.select_narx_model(y_train, u_train, all_terms, candidates)
     terms = all_terms[best["term_indices"]]
     narx.print_selected_terms(terms)
     a = kriging.fit_coefficient_matrix(
         {"best_terms": terms, "y_train": y_train, "u_train": u_train}, "lars"
     )
-    mean, std = x_train.mean(axis=0), x_train.std(axis=0)
+    mean = x_train.mean(axis=0) if input_mean is None else input_mean.copy()
+    std = x_train.std(axis=0) if input_std is None else input_std.copy()
     std[std == 0] = 1.0
     scaled = (x_train - mean) / std
     models = kriging.optimize_gp_hyperparameters(scaled, a, a.mean(axis=1))
@@ -215,120 +223,146 @@ def train_baseline(x_train, y_train, time, indices):
                       "input_mean": mean, "input_std": std}
 
 
+def enrich_adaptively(initial_inputs, initial_y, initial_terms, initial_a, initial_gp,
+                      candidate_pool, inputs, responses, time, update_structure,
+                      output_dir, initial_seed):
+    """Select responses sequentially; refit structure only at configured updates."""
+    terms = initial_terms.copy()
+    coefficients = initial_a.copy()
+    fitted = initial_gp
+    input_mean, input_std = fitted["input_mean"], fitted["input_std"]
+    pool = candidate_pool.copy()
+    added, scores_history = [], []
+    variance_history, pdf_history = [], []
+    all_terms = narx.make_narx_terms()
+    lookup = {tuple(term): i for i, term in enumerate(all_terms)}
+    weights_history, active_history, update_sizes = [], [], []
+    acquisition_history = []
+    mode = "structure_update" if update_structure else "fixed_structure"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    initial_history = initial_y[:narx.MAX_LAG]
+
+    def refresh_weights():
+        return recursive_sensitivity_weights(
+            initial_inputs, time, terms, predict_coefficients(fitted, initial_inputs),
+            initial_history)
+
+    def align(values):
+        result = np.zeros(len(all_terms))
+        for term, value in zip(terms, values):
+            result[lookup[tuple(term)]] = value
+        return result
+
+    weights = refresh_weights()
+    weights_history.append(align(weights))
+    active_history.append(align(np.ones(len(terms))).astype(bool))
+    update_sizes.append(N_INITIAL)
+    for size in range(N_INITIAL, N_FINAL):
+        scores, variance, pdf = acquisition_scores(fitted, inputs[pool], weights)
+        acquisition_history.append(align(weights))
+        position = int(np.argmax(scores))
+        selected = int(pool[position])
+        added.append(selected)
+        scores_history.append(float(scores[position]))
+        variance_history.append(float(variance[position]))
+        pdf_history.append(float(pdf[position]))
+        pool = np.delete(pool, position)
+        training_inputs = np.vstack((initial_inputs, inputs[added]))
+        structure_due = update_structure and (
+            (size + 1 - N_INITIAL) % STRUCTURE_UPDATE_INTERVAL == 0
+            or size + 1 == N_FINAL)
+        if structure_due:
+            # Only acquired responses enter structure selection and OLS fitting.
+            training_y = np.column_stack((initial_y, responses[:, added]))
+            terms, coefficients, fitted = train_baseline(
+                training_inputs, training_y, time, np.arange(size + 1),
+                previous_terms=terms, input_mean=input_mean, input_std=input_std)
+            print(f"Structure refreshed at N={size + 1}: {len(terms)} terms", flush=True)
+        else:
+            new_a = fit_one_trajectory(selected, inputs, responses, time, terms)
+            coefficients = np.column_stack((coefficients, new_a))
+            fitted = fit_gp(training_inputs, coefficients, input_mean, input_std)
+        if structure_due or (size + 1 - N_INITIAL) % SENSITIVITY_UPDATE_INTERVAL == 0:
+            weights = refresh_weights()
+            weights_history.append(align(weights))
+            active_history.append(align(np.ones(len(terms))).astype(bool))
+            update_sizes.append(size + 1)
+        print(f"{mode} {size + 1}/{N_FINAL}: RK4 index={selected}, "
+              f"score={scores[position]:.6e}, terms={len(terms)}", flush=True)
+        np.savez(
+            output_dir / "sampling_history.npz", initial_lhs_inputs=initial_inputs,
+            candidate_indices=candidate_pool, added_indices=np.array(added),
+            adaptive_inputs=training_inputs, scores=scores_history,
+            variance_scores=variance_history, pdf_weights=pdf_history,
+            all_terms=all_terms, final_terms=terms, coefficients=coefficients,
+            sensitivity_weights=np.array(weights_history),
+            active_terms_at_update=np.array(active_history),
+            acquisition_weights=np.array(acquisition_history), update_sizes=update_sizes,
+            initial_seed=initial_seed, pdf_exponent=PDF_EXPONENT,
+            sensitivity_start_time=SENSITIVITY_START_TIME,
+            sensitivity_update_interval=SENSITIVITY_UPDATE_INTERVAL,
+            structure_update_interval=STRUCTURE_UPDATE_INTERVAL,
+            structure_updates_enabled=update_structure)
+    return terms, fitted, np.array(added, dtype=int)
+
+
 def run_seed(initial_seed, inputs, responses, time, initial_state):
     if not 1 < N_INITIAL < N_FINAL:
         raise ValueError("Require 1 < N_INITIAL < N_FINAL.")
     output_dir = OUTPUT_DIR / f"seed_{initial_seed}"
     output_dir.mkdir(parents=True, exist_ok=True)
-    if N_PREDICT > len(inputs) or CANDIDATE_POOL_SIZE > len(inputs):
-        raise ValueError("Not enough stored RK4 inputs; reduce prediction/candidate counts.")
+    if max(N_PREDICT, CANDIDATE_POOL_SIZE, N_FINAL) > len(inputs):
+        raise ValueError("Not enough stored RK4 samples.")
     if CANDIDATE_POOL_SIZE < N_FINAL - N_INITIAL:
         raise ValueError("Candidate pool is too small to reach N_FINAL.")
     initial_rng, lhs_rng, pool_rng, random_rng = [
-        np.random.default_rng(stream) for stream in np.random.SeedSequence(initial_seed).spawn(4)
+        np.random.default_rng(stream)
+        for stream in np.random.SeedSequence(initial_seed).spawn(4)
     ]
-    candidate_pool = pool_rng.choice(
-        len(inputs), CANDIDATE_POOL_SIZE, replace=False
-    )
-    random_indices = random_rng.choice(candidate_pool, N_FINAL - N_INITIAL, replace=False)
-    pool = candidate_pool.copy()
+    candidate_pool = pool_rng.choice(len(inputs), CANDIDATE_POOL_SIZE, replace=False)
+    random_indices = random_rng.choice(len(inputs), N_FINAL, replace=False)
     initial_inputs = lhs_inputs(N_INITIAL, initial_rng)
     lhs100 = lhs_inputs(N_FINAL, lhs_rng)
-    # Evaluate the exact LHS designs on the same RK4 time grid as the stored data.
-    rk4_y = initial_y2_history(np.vstack((initial_inputs, lhs100)), time, initial_state,
-                               len(time), load_rk4_step())
+    rk4_y = initial_y2_history(
+        np.vstack((initial_inputs, lhs100)), time, initial_state,
+        len(time), load_rk4_step())
+    initial_y = rk4_y[:, :N_INITIAL]
     terms, a_initial, initial_gp = train_baseline(
-        initial_inputs, rk4_y[:, :N_INITIAL], time, np.arange(N_INITIAL))
+        initial_inputs, initial_y, time, np.arange(N_INITIAL))
     lhs_terms, a_lhs, lhs_gp = train_baseline(
         lhs100, rk4_y[:, N_INITIAL:], time, np.arange(N_FINAL))
-    input_mean, input_std = initial_gp["input_mean"], initial_gp["input_std"]
-    random_inputs = np.vstack((initial_inputs, inputs[random_indices]))
-    extra_coefficients = [fit_one_trajectory(i, inputs, responses, time, terms)
-                          for i in random_indices]
-    a_random = np.column_stack([a_initial, *extra_coefficients])
-    random_gp = fit_gp(random_inputs, a_random, input_mean, input_std)
-
-    a_adaptive = a_initial.copy()
-    adaptive_gp = initial_gp
-    representative_inputs = initial_inputs
-    initial_history = rk4_y[:narx.MAX_LAG, :N_INITIAL]
-    weights = recursive_sensitivity_weights(
-        representative_inputs, time, terms,
-        predict_coefficients(adaptive_gp, representative_inputs), initial_history
-    )
-    weight_update_sizes = [N_INITIAL]
-    weight_updates = [weights.copy()]
-    acquisition_weights = []
-    added_indices, selected_scores = [], []
-    selected_variance_scores, selected_pdf_weights = [], []
-    for size in range(N_INITIAL, N_FINAL):
-        # Candidate scoring uses the representative sensitivity weights cached below.
-        scores, variance_scores, pdf_weights = acquisition_scores(
-            adaptive_gp, inputs[pool], weights
-        )
-        acquisition_weights.append(weights.copy())
-        selected_position = int(np.argmax(scores))
-        selected_index = int(pool[selected_position])
-        selected_score = float(scores[selected_position])
-        selected_variance_score = float(variance_scores[selected_position])
-        selected_pdf_weight = float(pdf_weights[selected_position])
-        new_a = fit_one_trajectory(selected_index, inputs, responses, time, terms)
-        a_adaptive = np.column_stack((a_adaptive, new_a))
-        added_indices.append(selected_index)
-        selected_scores.append(selected_score)
-        selected_variance_scores.append(selected_variance_score)
-        selected_pdf_weights.append(selected_pdf_weight)
-        pool = np.delete(pool, selected_position)
-        adaptive_inputs = np.vstack((initial_inputs, inputs[added_indices]))
-        adaptive_gp = fit_gp(adaptive_inputs, a_adaptive, input_mean, input_std)
-        if (size + 1 - N_INITIAL) % SENSITIVITY_UPDATE_INTERVAL == 0:
-            weights = recursive_sensitivity_weights(
-                representative_inputs, time, terms,
-                predict_coefficients(adaptive_gp, representative_inputs), initial_history
-            )
-            weight_update_sizes.append(size + 1)
-            weight_updates.append(weights.copy())
-            print(f"Updated recursive sensitivity weights at N={size + 1}: {weights}", flush=True)
-        print(f"Adaptive {size + 1}/{N_FINAL}: added RK4 index={selected_index}, "
-              f"weighted score={selected_score:.6e}, "
-              f"variance score={selected_variance_score:.6e}, "
-              f"PDF weight={selected_pdf_weight:.6e}", flush=True)
-        np.savez(output_dir / "sampling_history.npz", initial_lhs_inputs=initial_inputs,
-                 lhs_inputs=lhs100, random_added_indices=random_indices, random_inputs=random_inputs,
-                 candidate_indices=candidate_pool, adaptive_inputs=adaptive_inputs,
-                 added_indices=np.array(added_indices), scores=np.array(selected_scores),
-                 variance_scores=np.array(selected_variance_scores),
-                 pdf_weights=np.array(selected_pdf_weights),
-                 pdf_exponent=PDF_EXPONENT,
-                 sensitivity_update_interval=SENSITIVITY_UPDATE_INTERVAL,
-                 sensitivity_start_time=SENSITIVITY_START_TIME,
-                 sensitivity_update_sizes=np.array(weight_update_sizes),
-                 sensitivity_weights=np.array(weight_updates),
-                 acquisition_weights=np.array(acquisition_weights),
-                 candidate_pool_size=CANDIDATE_POOL_SIZE, initial_seed=initial_seed,
-                 prediction_seed=initial_seed, adaptive_terms=terms, random_terms=terms,
-                 lhs_terms=lhs_terms, a_lhs=a_lhs, a_random=a_random, a_adaptive=a_adaptive,
-                 acquisition="normalized joint PDF**0.5 times sum of mean-square recursive sensitivity weights times coefficient GP variances",
-                 structure="LHS 100 selects independently; both enrichment models retain the shared initial LHS structure")
-
+    random_terms, a_random, random_gp = train_baseline(
+        inputs[random_indices], responses[:, random_indices], time, random_indices)
+    fixed_terms, fixed_gp, fixed_added = enrich_adaptively(
+        initial_inputs, initial_y, terms, a_initial, initial_gp, candidate_pool,
+        inputs, responses, time, False, output_dir / "adaptive_fixed", initial_seed)
+    updated_terms, updated_gp, updated_added = enrich_adaptively(
+        initial_inputs, initial_y, terms, a_initial, initial_gp, candidate_pool,
+        inputs, responses, time, True, output_dir / "adaptive_structure", initial_seed)
+    np.savez(output_dir / "designs.npz", initial_lhs_inputs=initial_inputs,
+             lhs_inputs=lhs100, random_indices=random_indices,
+             candidate_indices=candidate_pool, fixed_added_indices=fixed_added,
+             updated_added_indices=updated_added, lhs_terms=lhs_terms,
+             random_terms=random_terms, initial_terms=terms,
+             fixed_terms=fixed_terms, updated_terms=updated_terms,
+             a_lhs=a_lhs, a_random=a_random, seed=initial_seed)
     results = []
-    for key, label, fitted, train_indices, model_terms in (
+    for key, label, fitted, training, model_terms in (
         ("lhs", f"LHS {N_FINAL}", lhs_gp, np.empty(0, dtype=int), lhs_terms),
-        ("lhs_random", f"LHS {N_INITIAL} + random {N_FINAL - N_INITIAL}", random_gp,
-         random_indices, terms),
-        ("adaptive", f"LHS {N_INITIAL} + adaptive {N_FINAL - N_INITIAL}", adaptive_gp,
-         np.array(added_indices), terms),
+        ("random", f"Random {N_FINAL}", random_gp, random_indices, random_terms),
+        ("adaptive_fixed", f"LHS {N_INITIAL} + adaptive (fixed structure)",
+         fixed_gp, fixed_added, fixed_terms),
+        ("adaptive_structure", f"LHS {N_INITIAL} + adaptive (updated structure)",
+         updated_gp, updated_added, updated_terms),
     ):
         population = run_population_prediction(
             time=time, initial_state=initial_state, terms=model_terms,
             predict_coefficients=lambda x, fitted=fitted: predict_coefficients(fitted, x),
             n_samples=N_PREDICT, seed=initial_seed, batch_size=BATCH_SIZE,
             max_lag=narx.MAX_LAG, output_dir=output_dir / key,
-            model_name=label, training_indices=train_indices, reference_path=narx.DATA_PATH,
-        )
+            model_name=label, training_indices=training, reference_path=narx.DATA_PATH)
         results.append({"label": label, "population": population})
-    # Exact LHS inputs are external to the stored reference population.
-    training_union = np.union1d(random_indices, added_indices)
+    training_union = np.unique(np.concatenate((random_indices, fixed_added, updated_added)))
     return evaluate_seed(results, responses, inputs, training_union, initial_seed, output_dir)
 
 
@@ -342,10 +376,12 @@ def main():
         labels, rmse = run_seed(seed, inputs, responses, time, initial_state)
         seed_errors.append(rmse)
 
+    np.savez(OUTPUT_DIR / "all_seed_rmse.npz", time=time, seeds=list(SEEDS),
+             labels=labels, seed_rmse=np.array(seed_errors))
     # Each seed contributes one RMSE curve per model with equal weight.
     mean_rmse = np.mean(seed_errors, axis=0)
     fig, ax = plt.subplots(figsize=(11, 6))
-    for label, curve, style in zip(labels, mean_rmse, (":", "--", "-.")):
+    for label, curve, style in zip(labels, mean_rmse, (":", "--", "-.", "-")):
         ax.plot(time, curve, linestyle=style, label=label)
     ax.set(title=f"Mean y2 RMSE against RK4 across {len(SEEDS)} seeds",
            xlabel="Time (s)", ylabel="Mean RMSE (m)")
